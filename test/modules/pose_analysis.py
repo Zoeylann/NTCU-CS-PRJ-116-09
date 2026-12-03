@@ -1,84 +1,99 @@
-import torch
-import torch.nn as nn
+import cv2
+import joblib
+import time
 import numpy as np
-from collections import deque
 from ultralytics import YOLO
 import config
 
-class PoseLSTM(nn.Module):
-    def __init__(self, input_size=34, hidden_size=64, num_classes=3):
-        super().__init__()
-        self.lstm = nn.LSTM(input_size, hidden_size, batch_first=True)
-        self.fc   = nn.Linear(hidden_size, num_classes)
-    def forward(self, x):
-        _, (h_n, _) = self.lstm(x)
-        return self.fc(h_n[-1])
+CLASSES = {0: "Normal", 1: "Violence", 2: "Help"}
+CLASS_IDX = {name: idx for idx, name in CLASSES.items()}
+COLOR_MAP = {"Violence": (0, 0, 255), "Help": (0, 255, 255), "Normal": (0, 255, 0)}
 
-CLASS_MAP = {0: "Normal", 1: "Violence", 2: "Help"}
 
-_yolo_model  = None
-_lstm_model  = None
-_device      = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-_pose_history = {}  # {track_id: deque}
+class PoseAnalyzer:
+    """每台攝影機一個 YOLO tracker 與時序狀態，禁止跨鏡頭共用 track ID。"""
 
-def load_models():
-    global _yolo_model, _lstm_model
-    if _yolo_model is None:
-        _yolo_model = YOLO(config.POSE_MODEL_PATH)
-    if _lstm_model is None:
-        _lstm_model = PoseLSTM().to(_device)
-        _lstm_model.load_state_dict(
-            torch.load(config.LSTM_MODEL_PATH, map_location=_device)
-        )
-        _lstm_model.eval()
-        print("✅ 姿態分析模型載入完成")
+    def __init__(self, model_path=None, classifier_path=None):
+        self.model = YOLO(model_path or config.POSE_MODEL_PATH)
+        self.classifier = joblib.load(classifier_path or config.POSE_CLASSIFIER_PATH)
+        self.prev_keypoints = {}
+        self.action_trackers = {}
 
-def get_vector(frame) -> list:
-    """
-    輸入：BGR 影像幀
-    輸出：5 維向量 [暴力分數, 求救分數, 一般分數, 人數(正規化), 最高信心]
-    """
-    load_models()
-    results = _yolo_model.track(frame, persist=True, verbose=False)
-    
-    vector = [0.0, 0.0, 0.0, 0.0, 0.0]
-    
-    r = results[0]
-    if r.keypoints is None or r.boxes.id is None:
-        return vector
-    
-    keypoints_all = r.keypoints.xyn.cpu().numpy()
-    track_ids     = r.boxes.id.int().cpu().tolist()
-    
-    for i, tid in enumerate(track_ids):
-        kpts_flat = keypoints_all[i].flatten()
-        if len(kpts_flat) != 34:
-            continue
-        
-        if tid not in _pose_history:
-            _pose_history[tid] = deque(maxlen=45)
-        _pose_history[tid].append(kpts_flat)
-        
-        if len(_pose_history[tid]) == 45:
-            input_data = torch.FloatTensor(
-                np.array([list(_pose_history[tid])])
-            ).to(_device)
-            
-            with torch.no_grad():
-                prob      = torch.softmax(_lstm_model(input_data), dim=1)
-                conf_val, pred_idx = torch.max(prob, 1)
-                label     = CLASS_MAP.get(pred_idx.item(), "Normal")
-                confidence = conf_val.item()
-                
-                # 沿用你們原本的防誤判門檻
-                if label == "Violence" and confidence < config.VIOLENCE_CONF_THRESHOLD:
-                    label = "Normal"
-                
-                idx = {"Violence": 0, "Help": 1, "Normal": 2}[label]
-                vector[idx] = max(vector[idx], confidence)
-    
-    # 人數正規化（最多10人）
-    vector[3] = min(len(track_ids) / 10.0, 1.0)
-    vector[4] = max(vector[:3]) if any(v > 0 for v in vector[:3]) else 0.0
-    
-    return vector
+    @staticmethod
+    def _hands_raised(k):
+        return (k[18] > 0 and k[19] > 0 and k[20] > 0 and k[21] > 0
+                and k[19] < k[11] - 0.02 and k[21] < k[13] - 0.02)
+
+    def _motion(self, track_id, k, now):
+        score = 0.0
+        if track_id in self.prev_keypoints:
+            old, old_ts = self.prev_keypoints[track_id]
+            dt = now - old_ts
+            if 0.005 < dt < 1.0:
+                left = np.hypot(k[18] - old[18], k[19] - old[19]) / dt
+                right = np.hypot(k[20] - old[20], k[21] - old[21]) / dt
+                score = min(max(left, right) / 3.0, 1.0)
+        self.prev_keypoints[track_id] = (k.copy(), now)
+        return score
+
+    def analyze(self, frame):
+        result = self.model.track(frame, persist=True, verbose=False)[0]
+        people, vector = [], [0.0, 0.0, 0.0]
+        if result.keypoints is None or result.boxes.id is None:
+            return vector, people
+        kpts_all = result.keypoints.xyn.cpu().numpy()
+        ids = result.boxes.id.int().cpu().tolist()
+        boxes = result.boxes.xyxy.cpu().numpy()
+        now = time.time()
+        height, width = frame.shape[:2]
+        for i, track_id in enumerate(ids):
+            k = kpts_all[i].flatten()
+            if len(k) != 34:
+                continue
+            probs = self.classifier.predict_proba([k])[0]
+            motion = self._motion(track_id, k, now)
+            predicted = CLASSES[int(np.argmax(probs))]
+            violence_conf = float(probs[CLASS_IDX["Violence"]])
+            help_conf = float(probs[CLASS_IDX["Help"]])
+            raised = self._hands_raised(k)
+            if predicted == "Violence" and violence_conf >= config.VIOLENCE_CONF_THRESHOLD and motion >= 0.45:
+                label, confidence = "Violence", violence_conf
+            elif raised and help_conf >= 0.5:
+                label, confidence = "Help", help_conf
+            else:
+                label, confidence = "Normal", 0.0
+            previous = self.action_trackers.get(track_id)
+            if previous is None or previous["label"] != label:
+                self.action_trackers[track_id] = {"label": label, "start_time": now}
+            duration = now - self.action_trackers[track_id]["start_time"]
+            if label == "Violence": vector[0] = max(vector[0], confidence); vector[2] = max(vector[2], confidence)
+            if label == "Help": vector[1] = max(vector[1], confidence); vector[2] = max(vector[2], confidence)
+            x1, y1, x2, y2 = map(int, boxes[i])
+            people.append({"track_id": track_id, "box": (x1,y1,x2,y2), "pose_label": label,
+                "pose_confidence": confidence, "duration": duration, "motion_score": motion,
+                "l_wrist_px": (float(k[18]*width), float(k[19]*height)) if k[18] or k[19] else None,
+                "r_wrist_px": (float(k[20]*width), float(k[21]*height)) if k[20] or k[21] else None})
+        return vector, people
+
+    def draw(self, frame, people):
+        out = frame.copy()
+        for p in people:
+            x1,y1,x2,y2 = p["box"]; label = p["pose_label"]; color = COLOR_MAP[label]
+            cv2.rectangle(out, (x1,y1), (x2,y2), color, 2)
+            cv2.putText(out, f"ID:{p['track_id']} {label} {p['pose_confidence']:.2f}", (x1, max(15,y1-8)), cv2.FONT_HERSHEY_SIMPLEX, .45, color, 1)
+        return out
+
+# 相容舊單鏡頭呼叫。
+_legacy = None
+def _instance():
+    global _legacy
+    if _legacy is None: _legacy = PoseAnalyzer()
+    return _legacy
+def get_vector_and_draw(frame):
+    vec, people = _instance().analyze(frame)
+    return vec, _instance().draw(frame, people)
+def get_vector(frame): return get_vector_and_draw(frame)[0]
+def get_last_people():
+    return []
+def get_duration(track_id): return 0.0
+def get_max_motion_among_violent(): return 0.0
