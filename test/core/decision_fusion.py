@@ -8,13 +8,6 @@ import config
 class DecisionFusionLayer:
     """
     接收 15 維特徵向量，輸出風險機率 P 與等級。
-
-    索引對照：
-      X[0:3]   = 武器  [致命, 危險工具, 信心]
-      X[3:6]   = 姿態  [暴力, 求救, 信心]
-      X[6:9]   = 情緒  [激動, 抑鬱, 信心]
-      X[9:12]  = 音訊  [緊急, 破壞, 信心]
-      X[12:15] = 場域  [靜態, 動態, 危險]
     """
 
     FEATURE_LABELS = [
@@ -80,16 +73,12 @@ class DecisionFusionLayer:
         ])
 
     def _check_combination_rules(self, weapon_detected, weapon_lethal, pose_violent, is_fast) -> float:
-        """
-        調整說明：規則4(純暴力動作、無武器)的保底值從0.45提高到0.55，
-        讓姿態模組一旦判定暴力，系統整體反應更靈敏、更容易達到中風險以上。
-        """
         RULES = [
-            (weapon_lethal,                                0.75),
-            (weapon_detected and pose_violent and is_fast,  0.85),
-            (weapon_detected and pose_violent,               0.75),
-            (weapon_detected and not pose_violent,           0.50),
-            (pose_violent and not weapon_detected,           0.45),
+            (weapon_lethal,                               0.75),
+            (weapon_detected and pose_violent and is_fast, 0.85),
+            (weapon_detected and pose_violent,             0.65),
+            (weapon_detected and not pose_violent,         0.60),
+            (pose_violent and not weapon_detected,         0.55),
         ]
 
         best_floor = None
@@ -99,7 +88,7 @@ class DecisionFusionLayer:
                     best_floor = floor_value
         return best_floor
 
-    def fuse(self, X: np.ndarray, motion_score: float = None) -> tuple[float, str, str]:
+    def fuse(self, X: np.ndarray, motion_score: float = None, duration: float = 0.0) -> tuple[float, str, str]:
         device_vec = list(X[12:15].astype(int))
         self._scene = self._select_scene(device_vec)
 
@@ -120,7 +109,7 @@ class DecisionFusionLayer:
 
         weapon_detected = max(X[0], X[1]) > 0.4
         weapon_lethal    = X[0] > 0.5
-        pose_violent     = X[3] > 0.5
+        pose_violent     = (X[3] > 0.5) and (duration >= 0.5 or X[3] > 0.8)
         is_fast = (motion_score is not None) and (motion_score > self.MOTION_FAST_THRESHOLD)
 
         rule_floor = self._check_combination_rules(weapon_detected, weapon_lethal, pose_violent, is_fast)
@@ -128,7 +117,6 @@ class DecisionFusionLayer:
             raw = max(raw, rule_floor)
 
         raw *= self._SCENE_MULTIPLIER[self._scene]
-
         P = float(np.clip(raw, 0.0, 1.0))
 
         if P > config.RISK_HIGH:
@@ -143,9 +131,9 @@ class DecisionFusionLayer:
 
         return P, level, action
 
-    def fuse_person(self, person, scene: str = "static") -> tuple[float, str]:
-        weapon_lethal_score = person.weapon_confidence if person.weapon_group_idx == 0 else 0.0
-        weapon_danger_score = person.weapon_confidence if person.weapon_group_idx == 1 else 0.0
+    def fuse_person(self, person, scene: str = "static", audio_emergency: bool = False, **kwargs) -> tuple[float, str]:
+        weapon_lethal_score = person.weapon_confidence if person.weapon_held and person.weapon_group_idx == 0 else 0.0
+        weapon_danger_score = person.weapon_confidence if person.weapon_held and person.weapon_group_idx == 1 else 0.0
         pose_violence_score = person.pose_confidence if person.pose_label == "Violence" else 0.0
         pose_help_score     = person.pose_confidence if person.pose_label == "Help" else 0.0
         emotion_agit_score  = person.emotion_confidence if person.emotion_class_idx == 0 else 0.0
@@ -159,9 +147,14 @@ class DecisionFusionLayer:
 
         raw = float(np.dot(self._weights[:6], features))
 
+        if audio_emergency:
+            raw += float(self._weights[6] * 0.8)
+
         weapon_detected = max(weapon_lethal_score, weapon_danger_score) > 0.4
         weapon_lethal    = weapon_lethal_score > 0.5
-        pose_violent     = pose_violence_score > 0.5
+        
+        duration = getattr(person, "duration", 0.0)
+        pose_violent = (pose_violence_score > 0.5) and (duration >= 0.5 or pose_violence_score > 0.8)
         is_fast = getattr(person, "motion_score", 0.0) > self.MOTION_FAST_THRESHOLD
 
         rule_floor = self._check_combination_rules(weapon_detected, weapon_lethal, pose_violent, is_fast)
@@ -169,7 +162,6 @@ class DecisionFusionLayer:
             raw = max(raw, rule_floor)
 
         raw *= self._SCENE_MULTIPLIER.get(scene, 1.0)
-
         P = float(np.clip(raw, 0.0, 1.0))
 
         if P > config.RISK_HIGH:
