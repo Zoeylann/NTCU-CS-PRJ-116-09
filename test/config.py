@@ -56,7 +56,7 @@ SCREENSHOT_PUBLIC_URL_BASE = ""
 # ── AI視覺描述設定 ──────────────────────────────
 # 到 https://aistudio.google.com/apikey 免費申請 Gemini API Key 後填入下方
 ENABLE_VLM_DESCRIPTION = True
-VLM_API_KEY = "AQ.Ab8RN6LJbY7j01_uJj54Y1Wn3iniV0O-ES5ML3tamjPuH63EOg"   # ⚠️ 必填：沒有金鑰時會自動跳過VLM分析，只送文字通報
+VLM_API_KEY = ""   # ⚠️ 必填：沒有金鑰時會自動跳過VLM分析，只送文字通報
 VLM_MODEL_NAME = "gemini-3.5-flash"  # 2026年9月現行穩定版；gemini-1.5-flash/2.0-flash系列已停用
 # 預設不將校園截圖上傳公開圖床。
 ENABLE_PUBLIC_IMAGE_UPLOAD = False
